@@ -8,6 +8,7 @@ secret from service openclaw-sso purpose openbao-client-secret. Nothing secret i
   openbao/configure.py                      # apply
   openbao/configure.py --issue-infra-token  # also mint the long-lived admin token for automation
 """
+import base64
 import json
 import os
 import secrets
@@ -118,13 +119,21 @@ def main():
 
         api("POST", "sys/mounts/910", {"type": "kv", "options": {"version": "2"}, "description": "910 team secrets"})
 
-    # Kubernetes auth for the homelab cluster (MicroK8s, k8snode1). Each login's token reviews
-    # itself (its account has system:auth-delegator), so OpenBao holds no long-lived cluster JWT.
+    # Kubernetes auth for the homelab cluster (MicroK8s, k8snode1). Logins are reviewed (TokenReview) with the
+    # long-lived token of ServiceAccount openbao/openbao-token-reviewer (system:auth-delegator; infra
+    # flux/.../apps/openbao/token-reviewer.yaml), so a role may take a token whose audience isn't the API server's
+    # (sdlc-conveyor-batch: audience openbao). The token goes from kubectl straight to OpenBao: never printed or written.
     ensure_auth("kubernetes-homelab", "kubernetes")
-    ca = subprocess.run(["kubectl", "--kubeconfig", os.path.expanduser("~/.kube/configs/local-don"), "-n", "kube-system", "get",
-                         "configmap", "kube-root-ca.crt", "-o", "jsonpath={.data.ca\\.crt}"], capture_output=True, text=True, check=True).stdout
+    kube = ["kubectl", "--kubeconfig", os.path.expanduser("~/.kube/configs/local-don")]
+    ca = subprocess.run(kube + ["-n", "kube-system", "get", "configmap", "kube-root-ca.crt", "-o", "jsonpath={.data.ca\\.crt}"],
+                        capture_output=True, text=True, check=True).stdout
+    reviewer = base64.b64decode(subprocess.run(kube + ["-n", "openbao", "get", "secret", "openbao-token-reviewer-token", "-o",
+                                                       "jsonpath={.data.token}"], capture_output=True, text=True, check=True).stdout).decode()
+    if not reviewer:
+        sys.exit("openbao/openbao-token-reviewer-token has no token yet (is infra's Flux app openbao applied?)")
     api("POST", "auth/kubernetes-homelab/config", {"kubernetes_host": "https://192.168.2.92:16443", "kubernetes_ca_cert": ca,
-                                                  "disable_local_ca_jwt": True})
+                                                  "token_reviewer_jwt": reviewer, "disable_local_ca_jwt": True})
+    del reviewer
     api("POST", "auth/kubernetes-homelab/role/910", {
         "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["910"],
         # No custom audience: the token also authenticates its own TokenReview to the API server.
@@ -149,6 +158,14 @@ def main():
     api("POST", "auth/kubernetes-homelab/role/renovate", {
         "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["renovate"],
         "audience": "", "token_policies": ["renovate"], "token_ttl": "1h", "token_max_ttl": "1h"})
+
+    # Conveyor's Check batch locally signer Job (namespace 910): its projected token for audience openbao, of
+    # ServiceAccount conveyor-batchcheck, whose pods only Conveyor can start (infra apps/910/conveyor-batchcheck.yaml).
+    # Sign-only policy sdlc-conveyor-batch-sign (infra terraform/openclaw-identity/openbao-sdlc-transit.sh).
+    api("POST", "auth/kubernetes-homelab/role/sdlc-conveyor-batch", {
+        "bound_service_account_names": ["conveyor-batchcheck"], "bound_service_account_namespaces": ["910"],
+        "audience": "openbao", "token_policies": ["sdlc-conveyor-batch-sign"], "token_no_default_policy": True,
+        "token_ttl": "5m", "token_max_ttl": "10m"})
 
     members = {"admins": [], "team-910": []}
     for person, (email, user, groups) in PEOPLE.items():
