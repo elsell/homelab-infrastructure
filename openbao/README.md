@@ -35,3 +35,13 @@ docker compose exec openbao bao status -address=https://127.0.0.1:8200 -tls-serv
 
 Update OpenBao by changing the digest in `docker-compose.yml` (read the release notes; raft
 upgrades are one-way) and `docker compose up -d`.
+
+## External plugins
+
+OpenBao 2.x ships no AWS auth; the SDLC runner spokes (infra `terraform/sdlc-runners`) need it. `fetch-plugins.sh`
+downloads each plugin release from openbao/openbao-plugins, verifies the tarball's signature with OpenBao's release key
+(fingerprint pinned) and the binary's sha256 (pinned), into `plugins/` (mounted read-only at `/openbao/plugins`,
+`plugin_directory` in `config/openbao.hcl`; not in git). Then register it by that sha256 (admin token):
+`PUT sys/plugins/catalog/auth/aws {"sha256": ..., "command": "openbao-plugin-auth-aws_linux_amd64_v1", "version": "v0.1.2"}`.
+To update a plugin: new tag + sha256 in the script, run it, re-register, then `bao plugin reload -plugin aws`.
+Installed 2026-12-13: auth-aws v0.1.2 (mount `aws/`, configured by infra `terraform/sdlc-runners/openbao-sdlc-runners.sh`).

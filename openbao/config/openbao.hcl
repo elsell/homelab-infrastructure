@@ -2,6 +2,9 @@
 ui            = true
 disable_mlock = true # integrated storage: mlock is not recommended
 api_addr      = "https://secrets.jsksell.com"
+
+# External plugins (fetch-plugins.sh; registered by sha256 in the catalog): auth-aws for the SDLC runner spokes.
+plugin_directory = "/openbao/plugins"
 cluster_addr  = "https://openbao:8201"
 
 storage "raft" {

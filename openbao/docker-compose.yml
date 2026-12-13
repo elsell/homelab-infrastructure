@@ -55,6 +55,7 @@ services:
       - openbao-data:/openbao/file
       - openbao-tls:/openbao/tls:ro
       - openbao-unseal:/openbao/unseal:ro
+      - ./plugins:/openbao/plugins:ro # fetch-plugins.sh (signature-checked binaries, not in git)
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]

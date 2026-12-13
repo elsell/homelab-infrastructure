@@ -21,3 +21,4 @@ certs/
 # Credentials
 credentials.yml
 .vault_pass
+openbao/plugins/
