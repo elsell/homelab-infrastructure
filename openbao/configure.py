@@ -81,6 +81,10 @@ path "infra/data/observability/*" { capabilities = ["read"] }
     "renovate": """
 path "infra/data/renovate/*" { capabilities = ["read"] }
 """,
+    # CNPG backups (infra-owned namespaces): each namespace's External Secrets reads only its own Garage key,
+    # infra/cnpg-backups/<its namespace> (infra scripts/cnpg-backups/bootstrap.py writes them). KUBE is the
+    # kubernetes-homelab accessor; the alias metadata is the logging-in service account's namespace.
+    "cnpg-backups": 'path "infra/data/cnpg-backups/{{identity.entity.aliases.KUBE.metadata.service_account_namespace}}" { capabilities = ["read"] }\n',
     "self-password": 'path "auth/userpass/users/{{identity.entity.aliases.USERPASS.name}}/password" { capabilities = ["update"] }\n',
 }
 
@@ -110,8 +114,9 @@ def main():
         "role_type": "oidc", "user_claim": "email", "allowed_redirect_uris": REDIRECTS,
         "bound_claims": {"email": [p[0] for p in PEOPLE.values()]}, "oidc_scopes": ["openid", "email", "profile"],
         "token_ttl": "8h", "token_max_ttl": "24h", "token_policies": ["default"]})
+    kube_accessor = ensure_auth("kubernetes-homelab", "kubernetes")
     for name, body in POLICIES.items():
-        api("PUT", f"sys/policies/acl/{name}", {"policy": body.replace("USERPASS", userpass)})
+        api("PUT", f"sys/policies/acl/{name}", {"policy": body.replace("USERPASS", userpass).replace("KUBE", kube_accessor)})
 
     if "infra/" not in api("GET", "sys/mounts")["data"]:
         api("POST", "sys/mounts/infra", {"type": "kv", "options": {"version": "2"}, "description": "infra secrets (admins only)"})
@@ -158,6 +163,12 @@ def main():
     api("POST", "auth/kubernetes-homelab/role/renovate", {
         "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["renovate"],
         "audience": "", "token_policies": ["renovate"], "token_ttl": "1h", "token_max_ttl": "1h"})
+
+    # CNPG backups: ServiceAccount openbao-cnpg-backups in any namespace; policy cnpg-backups confines each login to
+    # infra/cnpg-backups/<its own namespace>, so a namespace without a stored key reads nothing.
+    api("POST", "auth/kubernetes-homelab/role/cnpg-backups", {
+        "bound_service_account_names": ["openbao-cnpg-backups"], "bound_service_account_namespaces": ["*"],
+        "audience": "", "token_policies": ["cnpg-backups"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
     # Conveyor's Check batch locally signer Job (namespace 910): its projected token for audience openbao, of
     # ServiceAccount conveyor-batchcheck, whose pods only Conveyor can start (infra apps/910/conveyor-batchcheck.yaml).
