@@ -84,7 +84,9 @@ path "infra/data/renovate/*" { capabilities = ["read"] }
     # CNPG backups (infra-owned namespaces): each namespace's External Secrets reads only its own Garage key,
     # infra/cnpg-backups/<its namespace> (infra scripts/cnpg-backups/bootstrap.py writes them). KUBE is the
     # kubernetes-homelab accessor; the alias metadata is the logging-in service account's namespace.
-    "cnpg-backups": 'path "infra/data/cnpg-backups/{{identity.entity.aliases.KUBE.metadata.service_account_namespace}}" { capabilities = ["read"] }\n',
+    # TALOS is the same for the Talos cluster (kubernetes-talos). A login has only one of the two aliases.
+    "cnpg-backups": "".join('path "infra/data/cnpg-backups/{{identity.entity.aliases.%s.metadata.service_account_namespace}}" { capabilities = ["read"] }\n' % a
+                            for a in ("KUBE", "TALOS")),
     "self-password": 'path "auth/userpass/users/{{identity.entity.aliases.USERPASS.name}}/password" { capabilities = ["update"] }\n',
 }
 
@@ -115,8 +117,9 @@ def main():
         "bound_claims": {"email": [p[0] for p in PEOPLE.values()]}, "oidc_scopes": ["openid", "email", "profile"],
         "token_ttl": "8h", "token_max_ttl": "24h", "token_policies": ["default"]})
     kube_accessor = ensure_auth("kubernetes-homelab", "kubernetes")
+    talos_accessor = ensure_auth("kubernetes-talos", "kubernetes")
     for name, body in POLICIES.items():
-        api("PUT", f"sys/policies/acl/{name}", {"policy": body.replace("USERPASS", userpass).replace("KUBE", kube_accessor)})
+        api("PUT", f"sys/policies/acl/{name}", {"policy": body.replace("USERPASS", userpass).replace("KUBE", kube_accessor).replace("TALOS", talos_accessor)})
 
     if "infra/" not in api("GET", "sys/mounts")["data"]:
         api("POST", "sys/mounts/infra", {"type": "kv", "options": {"version": "2"}, "description": "infra secrets (admins only)"})
@@ -124,59 +127,61 @@ def main():
 
         api("POST", "sys/mounts/910", {"type": "kv", "options": {"version": "2"}, "description": "910 team secrets"})
 
-    # Kubernetes auth for the homelab cluster (MicroK8s, k8snode1). Logins are reviewed (TokenReview) with the
+    # Kubernetes auth, one mount for each cluster: MicroK8s (k8snode1) and Talos (talos-1), with the same roles.
+    # Logins are reviewed (TokenReview) with the
     # long-lived token of ServiceAccount openbao/openbao-token-reviewer (system:auth-delegator; infra
     # flux/.../apps/openbao/token-reviewer.yaml), so a role may take a token whose audience isn't the API server's
     # (sdlc-conveyor-batch: audience openbao). The token goes from kubectl straight to OpenBao: never printed or written.
-    ensure_auth("kubernetes-homelab", "kubernetes")
-    kube = ["kubectl", "--kubeconfig", os.path.expanduser("~/.kube/configs/local-don")]
-    ca = subprocess.run(kube + ["-n", "kube-system", "get", "configmap", "kube-root-ca.crt", "-o", "jsonpath={.data.ca\\.crt}"],
-                        capture_output=True, text=True, check=True).stdout
-    reviewer = base64.b64decode(subprocess.run(kube + ["-n", "openbao", "get", "secret", "openbao-token-reviewer-token", "-o",
-                                                       "jsonpath={.data.token}"], capture_output=True, text=True, check=True).stdout).decode()
-    if not reviewer:
-        sys.exit("openbao/openbao-token-reviewer-token has no token yet (is infra's Flux app openbao applied?)")
-    api("POST", "auth/kubernetes-homelab/config", {"kubernetes_host": "https://192.168.2.92:16443", "kubernetes_ca_cert": ca,
-                                                  "token_reviewer_jwt": reviewer, "disable_local_ca_jwt": True})
-    del reviewer
-    api("POST", "auth/kubernetes-homelab/role/910", {
-        "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["910"],
-        # No custom audience: the token also authenticates its own TokenReview to the API server.
-        "audience": "", "token_policies": ["eso-910"], "token_ttl": "1h", "token_max_ttl": "1h"})
+    for mount, host, kubeconfig in (("kubernetes-homelab", "https://192.168.2.92:16443", "~/.kube/configs/local-don"),
+                                    ("kubernetes-talos", "https://192.168.2.93:16443", "~/.local/share/talos-migration/talos-1/kubeconfig")):
+        kube = ["kubectl", "--kubeconfig", os.path.expanduser(kubeconfig)]
+        ca = subprocess.run(kube + ["-n", "kube-system", "get", "configmap", "kube-root-ca.crt", "-o", "jsonpath={.data.ca\\.crt}"],
+                            capture_output=True, text=True, check=True).stdout
+        reviewer = base64.b64decode(subprocess.run(kube + ["-n", "openbao", "get", "secret", "openbao-token-reviewer-token", "-o",
+                                                           "jsonpath={.data.token}"], capture_output=True, text=True, check=True).stdout).decode()
+        if not reviewer:
+            sys.exit(f"{mount}: openbao/openbao-token-reviewer-token has no token yet (is infra's Flux app openbao applied?)")
+        api("POST", f"auth/{mount}/config", {"kubernetes_host": host, "kubernetes_ca_cert": ca,
+                                                      "token_reviewer_jwt": reviewer, "disable_local_ca_jwt": True})
+        del reviewer
+        api("POST", f"auth/{mount}/role/910", {
+            "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["910"],
+            # No custom audience: the token also authenticates its own TokenReview to the API server.
+            "audience": "", "token_policies": ["eso-910"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
-    # Self-hosted runners (namespace 910-runners, infra-owned): read infra/runners/* only.
-    api("POST", "auth/kubernetes-homelab/role/910-runners", {
-        "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["910-runners"],
-        "audience": "", "token_policies": ["runners-910"], "token_ttl": "1h", "token_max_ttl": "1h"})
+        # Self-hosted runners (namespace 910-runners, infra-owned): read infra/runners/* only.
+        api("POST", f"auth/{mount}/role/910-runners", {
+            "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["910-runners"],
+            "audience": "", "token_policies": ["runners-910"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
-    # Argo CD (namespace argocd, infra-owned): read infra/argocd/* only.
-    api("POST", "auth/kubernetes-homelab/role/argocd", {
-        "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["argocd"],
-        "audience": "", "token_policies": ["argocd"], "token_ttl": "1h", "token_max_ttl": "1h"})
+        # Argo CD (namespace argocd, infra-owned): read infra/argocd/* only.
+        api("POST", f"auth/{mount}/role/argocd", {
+            "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["argocd"],
+            "audience": "", "token_policies": ["argocd"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
-    # Observability (namespace observability, infra-owned): read infra/observability/* only.
-    api("POST", "auth/kubernetes-homelab/role/observability", {
-        "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["observability"],
-        "audience": "", "token_policies": ["observability"], "token_ttl": "1h", "token_max_ttl": "1h"})
+        # Observability (namespace observability, infra-owned): read infra/observability/* only.
+        api("POST", f"auth/{mount}/role/observability", {
+            "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["observability"],
+            "audience": "", "token_policies": ["observability"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
-    # Renovate (namespace renovate, infra-owned): read infra/renovate/* only.
-    api("POST", "auth/kubernetes-homelab/role/renovate", {
-        "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["renovate"],
-        "audience": "", "token_policies": ["renovate"], "token_ttl": "1h", "token_max_ttl": "1h"})
+        # Renovate (namespace renovate, infra-owned): read infra/renovate/* only.
+        api("POST", f"auth/{mount}/role/renovate", {
+            "bound_service_account_names": ["openbao-auth"], "bound_service_account_namespaces": ["renovate"],
+            "audience": "", "token_policies": ["renovate"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
-    # CNPG backups: ServiceAccount openbao-cnpg-backups in any namespace; policy cnpg-backups confines each login to
-    # infra/cnpg-backups/<its own namespace>, so a namespace without a stored key reads nothing.
-    api("POST", "auth/kubernetes-homelab/role/cnpg-backups", {
-        "bound_service_account_names": ["openbao-cnpg-backups"], "bound_service_account_namespaces": ["*"],
-        "audience": "", "token_policies": ["cnpg-backups"], "token_ttl": "1h", "token_max_ttl": "1h"})
+        # CNPG backups: ServiceAccount openbao-cnpg-backups in any namespace; policy cnpg-backups confines each login to
+        # infra/cnpg-backups/<its own namespace>, so a namespace without a stored key reads nothing.
+        api("POST", f"auth/{mount}/role/cnpg-backups", {
+            "bound_service_account_names": ["openbao-cnpg-backups"], "bound_service_account_namespaces": ["*"],
+            "audience": "", "token_policies": ["cnpg-backups"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
-    # Conveyor's Check batch locally signer Job (namespace 910): its projected token for audience openbao, of
-    # ServiceAccount conveyor-batchcheck, whose pods only Conveyor can start (infra apps/910/conveyor-batchcheck.yaml).
-    # Sign-only policy sdlc-conveyor-batch-sign (infra terraform/openclaw-identity/openbao-sdlc-transit.sh).
-    api("POST", "auth/kubernetes-homelab/role/sdlc-conveyor-batch", {
-        "bound_service_account_names": ["conveyor-batchcheck"], "bound_service_account_namespaces": ["910"],
-        "audience": "openbao", "token_policies": ["sdlc-conveyor-batch-sign"], "token_no_default_policy": True,
-        "token_ttl": "5m", "token_max_ttl": "10m"})
+        # Conveyor's Check batch locally signer Job (namespace 910): its projected token for audience openbao, of
+        # ServiceAccount conveyor-batchcheck, whose pods only Conveyor can start (infra apps/910/conveyor-batchcheck.yaml).
+        # Sign-only policy sdlc-conveyor-batch-sign (infra terraform/openclaw-identity/openbao-sdlc-transit.sh).
+        api("POST", f"auth/{mount}/role/sdlc-conveyor-batch", {
+            "bound_service_account_names": ["conveyor-batchcheck"], "bound_service_account_namespaces": ["910"],
+            "audience": "openbao", "token_policies": ["sdlc-conveyor-batch-sign"], "token_no_default_policy": True,
+            "token_ttl": "5m", "token_max_ttl": "10m"})
 
     members = {"admins": [], "team-910": []}
     for person, (email, user, groups) in PEOPLE.items():
