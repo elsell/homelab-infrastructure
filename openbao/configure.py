@@ -87,6 +87,9 @@ path "infra/data/renovate/*" { capabilities = ["read"] }
     # TALOS is the same for the Talos cluster (kubernetes-talos). A login has only one of the two aliases.
     "cnpg-backups": "".join('path "infra/data/cnpg-backups/{{identity.entity.aliases.%s.metadata.service_account_namespace}}" { capabilities = ["read"] }\n' % a
                             for a in ("KUBE", "TALOS")),
+    # App secrets (replaces Infisical): each namespace's External Secrets reads only infra/apps/<its namespace>/*.
+    "apps": "".join('path "infra/data/apps/{{identity.entity.aliases.%s.metadata.service_account_namespace}}/*" { capabilities = ["read"] }\n' % a
+                    for a in ("KUBE", "TALOS")),
     "self-password": 'path "auth/userpass/users/{{identity.entity.aliases.USERPASS.name}}/password" { capabilities = ["update"] }\n',
 }
 
@@ -174,6 +177,11 @@ def main():
         api("POST", f"auth/{mount}/role/cnpg-backups", {
             "bound_service_account_names": ["openbao-cnpg-backups"], "bound_service_account_namespaces": ["*"],
             "audience": "", "token_policies": ["cnpg-backups"], "token_ttl": "1h", "token_max_ttl": "1h"})
+
+        # App secrets: ServiceAccount openbao-apps in any namespace; policy apps confines each login to infra/apps/<its own namespace>/*.
+        api("POST", f"auth/{mount}/role/apps", {
+            "bound_service_account_names": ["openbao-apps"], "bound_service_account_namespaces": ["*"],
+            "audience": "", "token_policies": ["apps"], "token_ttl": "1h", "token_max_ttl": "1h"})
 
         # Conveyor's Check batch locally signer Job (namespace 910): its projected token for audience openbao, of
         # ServiceAccount conveyor-batchcheck, whose pods only Conveyor can start (infra apps/910/conveyor-batchcheck.yaml).
