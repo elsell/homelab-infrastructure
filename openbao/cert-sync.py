@@ -3,7 +3,7 @@ volume and reload OpenBao (SIGHUP to PID 1 in its PID namespace). --once: fetch 
 Keeps the current certificate if the cluster can't be reached."""
 import base64, json, os, signal, ssl, sys, time, urllib.request
 
-API = "https://192.168.2.92:16443/api/v1/namespaces/openbao/secrets/secrets-jsksell-com-tls"
+API = "https://192.168.2.93:16443/api/v1/namespaces/openbao/secrets/secrets-jsksell-com-tls"
 CRED = "/cred"
 TLS = "/tls"
 
