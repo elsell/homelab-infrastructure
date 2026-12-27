@@ -20,6 +20,11 @@ import urllib.request
 ADDR = "https://secrets.jsksell.com"
 ISSUER = "https://homelab-idp.sawfish-balance.ts.net"
 REDIRECTS = ["https://secrets.jsksell.com/ui/vault/auth/oidc/oidc/callback", "http://localhost:8250/oidc/callback"]
+# Kanidm (id.jsksell.com; infra terraform/kanidm): a second sign-in, for people in its group openbao_admins or openbao_users.
+# What they may do still comes from PEOPLE below, not from Kanidm.
+KANIDM = "https://id.jsksell.com/oauth2/openid/openbao"
+KANIDM_REDIRECTS = ["https://secrets.jsksell.com/ui/vault/auth/oidc-kanidm/oidc/callback", "http://localhost:8250/oidc/callback"]
+KANIDM_PEOPLE = {"John": "1cb964e5-856c-415c-8fa2-115c3fb39bf4"}  # their Kanidm ID, which doesn't change with a name or address
 # person -> (email, userpass name, groups)
 PEOPLE = {
     "John": ("contactjohnsell@gmail.com", "john", ["admins"]),
@@ -119,6 +124,19 @@ def main():
         "role_type": "oidc", "user_claim": "email", "allowed_redirect_uris": REDIRECTS,
         "bound_claims": {"email": [p[0] for p in PEOPLE.values()]}, "oidc_scopes": ["openid", "email", "profile"],
         "token_ttl": "8h", "token_max_ttl": "24h", "token_policies": ["default"]})
+    kanidm = ensure_auth("oidc-kanidm", "oidc")  # sorts after "oidc", which stays the default on the sign-in page
+    api("POST", "sys/auth/oidc-kanidm/tune", {"listing_visibility": "unauth", "description": "id.jsksell.com (Kanidm)"})
+    secret = subprocess.run([os.path.expanduser("~/.local/share/talos-migration/bin/kanidm-admin.sh"), "system", "oauth2", "show-basic-secret", "openbao"],
+                            capture_output=True, text=True).stdout.strip()
+    if secret:
+        api("POST", "auth/oidc-kanidm/config", {"oidc_discovery_url": KANIDM, "oidc_client_id": "openbao", "oidc_client_secret": secret,
+                                           "jwt_supported_algs": ["ES256"], "default_role": "person"})
+    else:
+        print("Kanidm's client secret not read (kanidm-admin.sh --login first); its sign-in settings are left as they are")
+    api("POST", "auth/oidc-kanidm/role/person", {
+        "role_type": "oidc", "user_claim": "sub", "allowed_redirect_uris": KANIDM_REDIRECTS,
+        "bound_claims": {"sub": list(KANIDM_PEOPLE.values())}, "oidc_scopes": ["openid", "email", "profile"],
+        "token_ttl": "8h", "token_max_ttl": "24h", "token_policies": ["default"]})
     kube_accessor = ensure_auth("kubernetes-homelab", "kubernetes")
     talos_accessor = ensure_auth("kubernetes-talos", "kubernetes")
     for name, body in POLICIES.items():
@@ -137,7 +155,10 @@ def main():
     # (sdlc-conveyor-batch: audience openbao). The token goes from kubectl straight to OpenBao: never printed or written.
     for mount, host, kubeconfig in (("kubernetes-homelab", "https://192.168.2.92:16443", "~/.kube/configs/local-don"),
                                     ("kubernetes-talos", "https://192.168.2.93:16443", "~/.local/share/talos-migration/talos-1/kubeconfig")):
-        kube = ["kubectl", "--kubeconfig", os.path.expanduser(kubeconfig)]
+        kube = ["kubectl", "--request-timeout=10s", "--kubeconfig", os.path.expanduser(kubeconfig)]
+        if subprocess.run(kube + ["get", "--raw", "/version"], capture_output=True).returncode:
+            print(f"{mount}: its cluster doesn't answer; its login and roles are left as they are")
+            continue
         ca = subprocess.run(kube + ["-n", "kube-system", "get", "configmap", "kube-root-ca.crt", "-o", "jsonpath={.data.ca\\.crt}"],
                             capture_output=True, text=True, check=True).stdout
         reviewer = base64.b64decode(subprocess.run(kube + ["-n", "openbao", "get", "secret", "openbao-token-reviewer-token", "-o",
@@ -200,8 +221,8 @@ def main():
         api("POST", f"identity/entity/name/{person}", {"metadata": {"email": email}, "policies": ["self-password"]})
         entity = api("GET", f"identity/entity/name/{person}")["data"]
         have = {(a["mount_accessor"], a["name"]) for a in entity.get("aliases") or []}
-        for accessor, alias in ((oidc, email), (userpass, user)):
-            if (accessor, alias) not in have:
+        for accessor, alias in ((oidc, email), (userpass, user), (kanidm, KANIDM_PEOPLE.get(person))):
+            if alias and (accessor, alias) not in have:
                 api("POST", "identity/entity-alias", {"name": alias, "canonical_id": entity["id"], "mount_accessor": accessor})
         for g in groups:
             members[g].append(entity["id"])
